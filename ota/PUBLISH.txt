@@ -1,0 +1,25 @@
+Live Trains — GitHub update files
+
+Repo (public): https://github.com/stefi01/Train-Tracker-4.3-inch-screen
+Branch: main
+
+Upload these two under ota/ on main:
+
+  ota/version.txt     one line: 1.19
+  ota/lt_43.bin       the exported firmware
+
+The glass reads:
+  https://raw.githubusercontent.com/stefi01/Train-Tracker-4.3-inch-screen/main/ota/version.txt
+  https://raw.githubusercontent.com/stefi01/Train-Tracker-4.3-inch-screen/main/ota/lt_43.bin
+
+Make the .bin (Arduino IDE 1.8):
+  Open the 4.3 sketch live_trains.ino
+  Tools: ESP32S3 Dev Module, OPI PSRAM, 16MB, 16M Flash (3MB APP/OTA)
+  Sketch → Export compiled Binary
+  File appears next to the sketch:
+    live_trains.ino.esp32s3.bin
+  Copy that file here and name it:
+    ota/lt_43.bin
+
+Do not upload a .hex.
+Board: Freenove FNK0115B, 4.3 inch TN, 480x272.
