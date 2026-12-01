@@ -9,3 +9,5 @@ Tools menu for this export: ESP32S3 Dev Module, Flash Size 16MB, partition 16M F
 
 All four files. The bin beside the sketch is the app only, and it goes at 0x10000.
 GitHub CHECK reads ota/version.txt. INSTALL reads ota/lt_43.bin, which is this sketch bin.
+1 Dec 2026, 2:03 AM compile. The app is 1203456 bytes and the first byte is E9. Version stays 1.19.
+Bootloader, partitions, and boot_app0 are the same files as the 26 Nov export.

@@ -1,4 +1,4 @@
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  /*
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 /*
   Live Trains — Freenove FNK0115B, 4.3 inch TN, 480x272.
   Pages are drawn at 800x480 and scaled onto this glass.
   USA Amtrak / VIA / Brightline, plus LIRR and Metro-North near New York.
@@ -14,7 +14,6 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include <HTTPUpdate.h>
 #include <Update.h>
 #include <Preferences.h>
 #include "esp_ota_ops.h"
@@ -216,6 +215,7 @@ char mtaEdit[52] = "";
 bool mtaKeyEdit = false;
 uint32_t lastTouch = 0;
 bool wifiOk = false;
+uint32_t lastWifiTry = 0;
 
 float homeLat = 36.7381f;
 float homeLon = -119.7856f;
@@ -515,8 +515,10 @@ void savePrefs() {
 
 void loadPrefs() {
   prefs.begin("rails", true);
-  strlcpy(wifiSsid, prefs.getString("ssid", "").c_str(), sizeof(wifiSsid));
-  strlcpy(wifiPass, prefs.getString("pass", "").c_str(), sizeof(wifiPass));
+  wifiSsid[0] = 0;
+  wifiPass[0] = 0;
+  if (!prefs.getString("ssid", wifiSsid, sizeof(wifiSsid))) wifiSsid[0] = 0;
+  if (!prefs.getString("pass", wifiPass, sizeof(wifiPass))) wifiPass[0] = 0;
   homeLat = prefs.getFloat("lat", 36.7381f);
   homeLon = prefs.getFloat("lon", -119.7856f);
   strlcpy(homeStop, prefs.getString("stop", "FNO").c_str(), sizeof(homeStop));
@@ -764,7 +766,20 @@ bool httpGetSmall(const char *url, char *out, int outn, uint16_t timeout) {
     http.addHeader("Accept", "application/json,*/*");
     int code = http.GET();
     if (code == 200) {
-      int got = http.getStream().readBytes(out, outn - 1);
+      int got = 0;
+      uint32_t t0 = millis();
+      while (got < outn - 1 && millis() - t0 < timeout) {
+        int n = http.getStream().available();
+        if (n > 0) {
+          if (got + n > outn - 1) n = outn - 1 - got;
+          int r = http.getStream().readBytes(out + got, n);
+          if (r <= 0) break;
+          got += r;
+          continue;
+        }
+        if (!http.connected()) break;
+        delay(2);
+      }
       out[got] = 0;
       ok = got > 0;
     }
@@ -864,27 +879,80 @@ void otaFlashGithub() {
     otaNote("net busy");
     return;
   }
-  WiFiClientSecure c;
-  c.setInsecure();
-  HTTPUpdate u(180000);
-  u.rebootOnUpdate(false);
-  u.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  u.onProgress(otaProgress);
-  t_httpUpdate_return r = u.update(
-      c, url, "", [](HTTPClient *http) {
-        if (!http) return;
-        http->addHeader("Accept", "application/octet-stream");
-        http->setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-        http->setTimeout(180000);
-      });
+  WiFiClientSecure cli;
+  cli.setInsecure();
+  HTTPClient http;
+  ltHttp(http, 180000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  bool begun = false;
+  const char *why = "download fail";
+  if (!http.begin(cli, url)) {
+    httpUnlock();
+    otaNote(why);
+    return;
+  }
+  int code = http.GET();
+  int len = http.getSize();
+  const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
+  if (code != 200 || len < 100000) {
+    if (code != 200) why = "download fail";
+    else why = "file too small";
+  } else if (slot && (size_t)len > slot->size) {
+    why = "file bigger than update slot";
+  } else if (!Update.begin((size_t)len)) {
+    why = "flash begin fail";
+  } else {
+    begun = true;
+    WiFiClient *stream = http.getStreamPtr();
+    if (!stream) why = "download fail";
+    else {
+      uint8_t *buf = (uint8_t *)ps_malloc(4096);
+      if (!buf) buf = (uint8_t *)malloc(4096);
+      if (!buf) why = "no ram";
+      else {
+        size_t got = 0;
+        uint32_t idle = millis();
+        why = nullptr;
+        while (got < (size_t)len) {
+          int n = stream->read(buf, 4096);
+          if (n <= 0) {
+            if (!http.connected() || millis() - idle > 20000UL) {
+              why = "download fail";
+              break;
+            }
+            delay(2);
+            continue;
+          }
+          idle = millis();
+          if (got == 0 && buf[0] != 0xE9) {
+            why = "not a firmware file";
+            break;
+          }
+          if (Update.write(buf, (size_t)n) != (size_t)n) {
+            why = "flash write fail";
+            break;
+          }
+          got += (size_t)n;
+          otaProgress((int)got, len);
+        }
+        free(buf);
+        if (!why && got != (size_t)len) why = "download fail";
+        if (!why && !Update.end(true)) why = "flash end fail";
+      }
+    }
+  }
+  if (begun && why) Update.abort();
+  http.end();
+  cli.stop();
   httpUnlock();
-  if (r == HTTP_UPDATE_OK) {
-    otaPct = 100;
-    otaNote("done  rebooting");
-    delay(800);
-    ESP.restart();
-  } else
-    otaNote("download fail");
+  if (why) {
+    otaNote(why);
+    return;
+  }
+  otaPct = 100;
+  otaNote("done  rebooting");
+  delay(800);
+  ESP.restart();
 }
 
 bool flashFromFile(File &f) {
@@ -2408,9 +2476,6 @@ static const char *const RAIL_NAME[] = {
 TagBox tagBox[48];
 int nTagBox;
 int markX[36], markY[36], nMarks;
-TagBox inkBox[MAX_T];
-int nInkBox = 0;
-int nameTags = -1;
 
 bool railNearHome(const RailPt *p) {
   float lim = (float)rangeNm + 60.0f;
@@ -2653,7 +2718,6 @@ void drawTracks() {
   drawLiveRails(col);
   for (int i = 0; i < n; i++) drawStationNames(RAIL_ALL[i]);
   for (int i = 0; i < MTA_RAIL_N; i++) drawStationNames(MTA_RAIL[i]);
-  nameTags = nTagBox;
 }
 
 void drawTrainMark(const Train &t, bool sel) {
@@ -2690,18 +2754,6 @@ void drawTrainMark(const Train &t, bool sel) {
   gfx->setTextColor(COL_YEL, COL_BLK);
   gfx->setCursor(bx + 3, by + 2);
   gfx->print(t.num);
-  int boxL = ix - 14, boxT = iy - 14, boxR = ix + 16, boxB = iy + 16;
-  if (bx - 2 < boxL) boxL = bx - 2;
-  if (by - 2 < boxT) boxT = by - 2;
-  if (bx + bw + 2 > boxR) boxR = bx + bw + 2;
-  if (by + bh + 2 > boxB) boxB = by + bh + 2;
-  if (nInkBox < MAX_T) {
-    inkBox[nInkBox].x = boxL;
-    inkBox[nInkBox].y = boxT;
-    inkBox[nInkBox].w = boxR - boxL;
-    inkBox[nInkBox].h = boxB - boxT;
-    nInkBox++;
-  }
 }
 
 bool onCompass(int x, int y) {
@@ -2790,304 +2842,41 @@ void drawAbout();
 void drawWifi();
 void openWifi();
 
-bool keepHomePixel(int x, int y) {
-  if (onCompass(x, y)) return true;
-  if (y >= 6 && y < 38 && ((x >= 8 && x < 308) || (x >= 400 && x < 792))) return true;
-  for (int i = 0; i < nameTags; i++) {
-    int tx = tagBox[i].x - 4, ty = tagBox[i].y - 4, tw = tagBox[i].w + 8, th = tagBox[i].h + 8;
-    if (x >= tx && x < tx + tw && y >= ty && y < ty + th) return true;
-  }
-  return false;
-}
-
-bool spanKept(int x, int w, int yy) {
-  if (yy >= 6 && yy < 38 && ((x < 308 && x + w > 8) || (x < 792 && x + w > 400))) return true;
-  if (yy < 44 || yy > MAP_H - 44) {
-    for (int c = 0; c < w; c++)
-      if (onCompass(x + c, yy)) return true;
-  }
-  for (int i = 0; i < nameTags; i++) {
-    int ty = tagBox[i].y - 4, th = tagBox[i].h + 8;
-    if (yy < ty || yy >= ty + th) continue;
-    int tx = tagBox[i].x - 4, tw = tagBox[i].w + 8;
-    if (x < tx + tw && x + w > tx) return true;
-  }
-  return false;
-}
-
-void restoreInk() {
-  static uint16_t row[800];
-  for (int i = 0; i < nInkBox; i++) {
-    int x = inkBox[i].x, y = inkBox[i].y, w = inkBox[i].w, h = inkBox[i].h;
-    if (x < 0) {
-      w += x;
-      x = 0;
-    }
-    if (y < 0) {
-      h += y;
-      y = 0;
-    }
-    if (x + w > PW) w = PW - x;
-    if (y + h > MAP_H) h = MAP_H - y;
-    if (w < 1 || h < 1) continue;
-    for (int r = 0; r < h; r++) {
-      int yy = y + r;
-      if (!spanKept(x, w, yy) && mapOk && mapFb) {
-        memcpy(row, mapFb + yy * PW + x, (size_t)w * 2);
-        gfx->draw16bitRGBBitmap(x, yy, row, w, 1);
-        continue;
-      }
-      for (int c = 0; c < w; c++) {
-        int xx = x + c;
-        if (keepHomePixel(xx, yy)) continue;
-        uint16_t col = COL_BG;
-        if (mapOk && mapFb) col = mapFb[yy * PW + xx];
-        gfx->drawPixel(xx, yy, col);
-      }
-    }
-  }
-}
-
-bool nearInk(int x0, int y0, int x1, int y1) {
-  int minx = x0 < x1 ? x0 : x1;
-  int maxx = x0 > x1 ? x0 : x1;
-  int miny = y0 < y1 ? y0 : y1;
-  int maxy = y0 > y1 ? y0 : y1;
-  minx -= 8;
-  maxx += 8;
-  miny -= 8;
-  maxy += 8;
-  for (int i = 0; i < nInkBox; i++) {
-    if (inkBox[i].x < maxx && inkBox[i].x + inkBox[i].w > minx && inkBox[i].y < maxy &&
-        inkBox[i].y + inkBox[i].h > miny)
-      return true;
-  }
-  return false;
-}
-
-void putClip(int x, int y, uint16_t col) {
-  if ((unsigned)x >= (unsigned)PW || (unsigned)y >= (unsigned)MAP_H) return;
-  if (keepHomePixel(x, y)) return;
-  for (int i = 0; i < nInkBox; i++) {
-    if (x >= inkBox[i].x && x < inkBox[i].x + inkBox[i].w && y >= inkBox[i].y &&
-        y < inkBox[i].y + inkBox[i].h) {
-      gfx->drawPixel(x, y, col);
-      return;
-    }
-  }
-}
-
-void lineClip(int x0, int y0, int x1, int y1, uint16_t col) {
-  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-  int err = dx + dy;
-  for (;;) {
-    putClip(x0, y0, col);
-    if (x0 == x1 && y0 == y1) break;
-    int e2 = 2 * err;
-    if (e2 >= dy) {
-      err += dy;
-      x0 += sx;
-    }
-    if (e2 <= dx) {
-      err += dx;
-      y0 += sy;
-    }
-  }
-}
-
-void fatClip(int x0, int y0, int x1, int y1, uint16_t col, int half) {
-  float dx = (float)(x1 - x0), dy = (float)(y1 - y0);
-  float len = hypotf(dx, dy);
-  if (len < 1) {
-    int yy = y0;
-    if (yy < 0) yy = 0;
-    if (yy > MAP_H - 1) yy = MAP_H - 1;
-    for (int i = -half - 1; i <= half + 1; i++)
-      for (int j = -half - 1; j <= half + 1; j++)
-        if (i * i + j * j <= (half + 1) * (half + 1)) putClip(x0 + j, yy + i, col);
-    return;
-  }
-  float nx = -dy / len, ny = dx / len;
-  for (int i = -half; i <= half; i++) {
-    int ay = y0 + (int)(ny * i);
-    int by = y1 + (int)(ny * i);
-    if (ay < 0) ay = 0;
-    if (ay > MAP_H - 1) ay = MAP_H - 1;
-    if (by < 0) by = 0;
-    if (by > MAP_H - 1) by = MAP_H - 1;
-    lineClip(x0 + (int)(nx * i), ay, x1 + (int)(nx * i), by, col);
-  }
-}
-
-void strokeClip(float aLat, float aLon, float bLat, float bLon, uint16_t col) {
-  float x0, y0, x1, y1;
-  llToXY(aLat, aLon, x0, y0);
-  llToXY(bLat, bLon, x1, y1);
-  if (!clipMap(x0, y0, x1, y1)) return;
-  int ax = (int)x0, ay = (int)y0, bx = (int)x1, by = (int)y1;
-  if (!nearInk(ax, ay, bx, by)) return;
-  fatClip(ax, ay, bx, by, COL_BLK, 3);
-  fatClip(ax, ay, bx, by, col, 1);
-  float dx = x1 - x0, dy = y1 - y0;
-  float len = hypotf(dx, dy);
-  if (len < 16) return;
-  float ux = dx / len, uy = dy / len, px = -uy, py = ux;
-  for (float s = 10; s < len; s += 18) {
-    int cx = (int)(x0 + ux * s), cy = (int)(y0 + uy * s);
-    if (cy < 3 || cy > MAP_H - 4) continue;
-    int xA = cx + (int)(px * 5), yA = cy + (int)(py * 5);
-    int xB = cx - (int)(px * 5), yB = cy - (int)(py * 5);
-    if (!nearInk(xA, yA, xB, yB)) continue;
-    lineClip(xA, yA, xB, yB, COL_BLK);
-  }
-}
-
-void repairHomeRails() {
-  uint16_t col = dayMode ? RGB565(255, 196, 0) : RGB565(255, 220, 48);
-  int n = (int)(sizeof(RAIL_ALL) / sizeof(RAIL_ALL[0]));
-  for (int i = 0; i < n; i++) {
-    const RailPt *p = RAIL_ALL[i];
-    if (!railNearHome(p)) continue;
-    const RailPt *prev = nullptr;
-    for (; p->lat < 900.0f; p++) {
-      if (prev) strokeClip(prev->lat, prev->lon, p->lat, p->lon, col);
-      prev = p;
-    }
-  }
-  for (int i = 0; i < MTA_RAIL_N; i++) {
-    const RailPt *p = MTA_RAIL[i];
-    if (!railNearHome(p)) continue;
-    const RailPt *prev = nullptr;
-    for (; p->lat < 900.0f; p++) {
-      if (prev) strokeClip(prev->lat, prev->lon, p->lat, p->lon, col);
-      prev = p;
-    }
-  }
-  for (int i = 0; i < nTrains; i++) {
-    int prev = -1;
-    for (int s = 0; s < trains[i].nStops; s++) {
-      int k = findStop(trains[i].stops[s]);
-      if (k < 0) continue;
-      if (prev >= 0 && distPts(stops[prev].lat, stops[prev].lon, stops[k].lat, stops[k].lon) < 90.0f)
-        strokeClip(stops[prev].lat, stops[prev].lon, stops[k].lat, stops[k].lon, col);
-      prev = k;
-    }
-  }
-}
-
-void restampHit() {
-  for (int m = 0; m < nMarks; m++) {
-    int ix = markX[m], iy = markY[m];
-    bool hit = false;
-    for (int b = 0; b < nInkBox && !hit; b++) {
-      if (ix + 8 >= inkBox[b].x && ix - 8 < inkBox[b].x + inkBox[b].w && iy + 8 >= inkBox[b].y &&
-          iy - 8 < inkBox[b].y + inkBox[b].h)
-        hit = true;
-    }
-    if (!hit) continue;
-    if (iy - 7 < 38 && iy + 7 >= 6 && ((ix + 7 >= 8 && ix - 7 < 308) || (ix + 7 >= 400 && ix - 7 < 792)))
-      continue;
-    bool onName = false;
-    for (int i = 0; i < nameTags && !onName; i++) {
-      int tx = tagBox[i].x - 4, ty = tagBox[i].y - 4, tw = tagBox[i].w + 8, th = tagBox[i].h + 8;
-      int cx = ix < tx ? tx : (ix > tx + tw ? tx + tw : ix);
-      int cy = iy < ty ? ty : (iy > ty + th ? ty + th : iy);
-      int dx = ix - cx, dy = iy - cy;
-      if (dx * dx + dy * dy <= 64) onName = true;
-    }
-    if (onName) continue;
-    gfx->fillCircle(ix, iy, 7, COL_BLK);
-    gfx->drawCircle(ix, iy, 7, COL_WHT);
-    gfx->fillCircle(ix, iy, 3, COL_HOT);
-  }
-}
-
-void paintHomeClock(bool fillBar) {
+void paintHomeClock() {
   time_t now = time(nullptr);
   struct tm ti;
   lastClock = millis();
+  gfx->fillRoundRect(400, 6, 392, 32, 4, COL_BLK);
+  if (now < 1600000000LL || !localtime_r(&now, &ti)) return;
+  int hr = ti.tm_hour > 12 ? ti.tm_hour - 12 : (ti.tm_hour ? ti.tm_hour : 12);
+  static const char *wd[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  static const char *mo[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
   char line[40];
-  line[0] = 0;
-  if (now >= 1600000000LL && localtime_r(&now, &ti)) {
-    int hr = ti.tm_hour > 12 ? ti.tm_hour - 12 : (ti.tm_hour ? ti.tm_hour : 12);
-    static const char *wd[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    static const char *mo[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    snprintf(line, sizeof(line), "%d:%02d %s  %s %s %d", hr, ti.tm_min, ti.tm_hour >= 12 ? "PM" : "AM",
-             wd[ti.tm_wday], mo[ti.tm_mon], ti.tm_mday);
-  }
-  static char shown[40] = "\n";
-  if (!fillBar && !strcmp(shown, line)) return;
-  strlcpy(shown, line, sizeof(shown));
-  if (fillBar) gfx->fillRoundRect(400, 6, 392, 32, 4, COL_BLK);
-  if (!line[0]) return;
-  char pad[28];
-  snprintf(pad, sizeof(pad), "%-22s", line);
+  snprintf(line, sizeof(line), "%d:%02d %s  %s %s %d", hr, ti.tm_min, ti.tm_hour >= 12 ? "PM" : "AM",
+           wd[ti.tm_wday], mo[ti.tm_mon], ti.tm_mday);
   gfx->setTextColor(COL_YEL, COL_BLK);
   gfx->setTextSize(2);
   gfx->setCursor(410, 12);
-  gfx->print(pad);
-}
-
-void paintLiveBar(bool fillBar) {
-  int known = findStop(homeStop);
-  const char *live = trainsErr[0] ? trainsErr : "LIVE";
-  const char *city = known >= 0 ? stops[known].city : "";
-  static char shownL[28] = "\n";
-  static char shownC[24] = "\n";
-  if (!fillBar && !strcmp(shownL, live) && !strcmp(shownC, city)) return;
-  bool liveChg = strcmp(shownL, live) != 0;
-  bool cityChg = strcmp(shownC, city) != 0;
-  char prevL[28];
-  strlcpy(prevL, shownL, sizeof(prevL));
-  strlcpy(shownL, live, sizeof(shownL));
-  strlcpy(shownC, city, sizeof(shownC));
-  if (fillBar) gfx->fillRoundRect(8, 6, 300, 32, 4, COL_BLK);
-  gfx->setTextSize(2);
-  if (fillBar || liveChg) {
-    gfx->setTextColor(COL_YEL, COL_BLK);
-    gfx->setCursor(16, 12);
-    if (fillBar)
-      gfx->print(live);
-    else {
-      char pad[28];
-      int n = (int)strlen(live);
-      int p = (int)strlen(prevL);
-      if (p < n) p = n;
-      if (p > (int)sizeof(pad) - 1) p = (int)sizeof(pad) - 1;
-      snprintf(pad, sizeof(pad), "%-*s", p, live);
-      gfx->print(pad);
-    }
-  }
-  if (city[0] && (fillBar || liveChg || cityChg)) {
-    gfx->setTextColor(COL_WHT, COL_BLK);
-    gfx->setCursor(160, 12);
-    gfx->print(city);
-  }
+  gfx->print(line);
 }
 
 void drawHomeLayer() {
   page = PG_HOME;
-  nInkBox = 0;
   blitMap();
   drawTracks();
   for (int i = 0; i < nTrains; i++) drawTrainMark(trains[i], i == selected);
-  paintLiveBar(true);
-  paintHomeClock(true);
-}
-
-void refreshHomeTrains() {
-  if (nameTags < 0 || mapOx || mapOy) {
-    drawHomeLayer();
-    return;
+  int known = findStop(homeStop);
+  gfx->fillRoundRect(8, 6, 300, 32, 4, COL_BLK);
+  gfx->setTextColor(COL_YEL, COL_BLK);
+  gfx->setTextSize(2);
+  gfx->setCursor(16, 12);
+  gfx->print(trainsErr[0] ? trainsErr : "LIVE");
+  if (known >= 0) {
+    gfx->setTextColor(COL_WHT, COL_BLK);
+    gfx->setCursor(160, 12);
+    gfx->print(stops[known].city);
   }
-  restoreInk();
-  repairHomeRails();
-  restampHit();
-  nTagBox = nameTags;
-  nInkBox = 0;
-  for (int i = 0; i < nTrains; i++) drawTrainMark(trains[i], i == selected);
-  paintLiveBar(false);
+  paintHomeClock();
 }
 
 void drawHome() {
@@ -4363,7 +4152,23 @@ void applyWifiSave() {
     drawWifi();
     return;
   }
+  if (wifiScanBusy) {
+    WiFi.scanDelete();
+    wifiScanBusy = false;
+  }
   savePrefs();
+  char gotSsid[sizeof(wifiSsid)];
+  char gotPass[sizeof(wifiPass)];
+  gotSsid[0] = gotPass[0] = 0;
+  prefs.begin("rails", true);
+  if (!prefs.getString("ssid", gotSsid, sizeof(gotSsid))) gotSsid[0] = 0;
+  if (!prefs.getString("pass", gotPass, sizeof(gotPass))) gotPass[0] = 0;
+  prefs.end();
+  if (strcmp(gotSsid, wifiSsid) != 0 || strcmp(gotPass, wifiPass) != 0) {
+    strlcpy(wifiMsg, "save failed", sizeof(wifiMsg));
+    drawWifi();
+    return;
+  }
   gfx->fillScreen(COL_BG);
   gfx->setTextColor(COL_HOT, COL_BG);
   gfx->setTextSize(2);
@@ -4854,7 +4659,7 @@ void takeNetResult() {
   netDone = false;
   int j = netDoneJob;
   if (j == NET_TRAINS) {
-    if (page == PG_HOME) refreshHomeTrains();
+    if (page == PG_HOME) drawHomeLayer();
     else if (page == PG_LIST) drawList();
     else if (page == PG_DEPOT) drawDepot();
     else if (page == PG_CLOCK) drawClock();
@@ -4873,6 +4678,15 @@ void takeNetResult() {
   }
 }
 
+void armWifi() {
+#if CONFIG_LWIP_IPV6
+  WiFi.enableIPv6(false);
+#endif
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSsid, wifiPass);
+  lastWifiTry = millis();
+}
+
 void connectWifi() {
   loadPrefs();
   if (wifiSsid[0] == 0) {
@@ -4882,8 +4696,7 @@ void connectWifi() {
   gfx->fillScreen(COL_BG);
   statusLine("linking");
   delay(3000);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(wifiSsid, wifiPass);
+  armWifi();
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   wifiOk = wifiLinked();
@@ -4893,6 +4706,7 @@ void connectWifi() {
     delay(3000);
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     applyTz();
+    WiFi.setDNS(IPAddress(1, 1, 1, 1), IPAddress(8, 8, 8, 8));
     askNet(NET_MAP);
     if (!netPend) netPend = NET_TRAINS;
   }
@@ -5003,6 +4817,22 @@ void loop() {
     }
   }
   takeNetResult();
+  if (wifiSsid[0] && !wifiScanBusy && page != PG_WIFI) {
+    if (!wifiLinked()) {
+      wifiOk = false;
+      if (millis() - lastWifiTry > 20000UL) armWifi();
+    } else if (!wifiOk) {
+      wifiOk = true;
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+      applyTz();
+      WiFi.setDNS(IPAddress(1, 1, 1, 1), IPAddress(8, 8, 8, 8));
+      if (mapOn && !mapOk) {
+        askNet(NET_MAP);
+        if (!netPend) netPend = NET_TRAINS;
+      } else
+        askNet(NET_TRAINS);
+    }
+  }
   if (onQuietPage()) {
     delay(8);
     return;
@@ -5019,7 +4849,7 @@ void loop() {
   }
   if (wifiLinked() && page == PG_HOME && millis() - lastFetch > 30000UL && !netBusy)
     askNet(NET_TRAINS);
-  if (page == PG_HOME && millis() - lastClock > 1000UL) paintHomeClock(false);
+  if (page == PG_HOME && millis() - lastClock > 1000UL) paintHomeClock();
   if (page == PG_CLOCK && millis() - lastClock > 1000UL) paintClockTime();
   delay(8);
 }
