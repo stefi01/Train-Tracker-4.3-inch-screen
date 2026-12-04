@@ -3884,14 +3884,11 @@ void choosePlaceHit(int i) {
   if (k < 0) return;
   useStop(k);
   savePrefs();
-  gfx->fillScreen(COL_BG);
-  gfx->setTextColor(COL_HOT, COL_BG);
-  gfx->setTextSize(2);
-  centre("saved", CX, 180);
-  gfx->setTextColor(COL_TXT, COL_BG);
-  centre(homeStop, CX, 220);
-  delay(600);
-  ESP.restart();
+  nHist = 0;
+  resetView();
+  drawHome();
+  settleTwice();
+  refreshGeo();
 }
 
 bool placeHitRow(int x, int y, const char *s, int y0) {
@@ -3941,8 +3938,10 @@ void tapPlace(int x, int y) {
 void startWifiScan() {
   nWifiScan = 0;
   wifiScanTop = 0;
-  wifiScanBusy = true;
+  wifiScanBusy = false;
   strlcpy(wifiMsg, "scanning", sizeof(wifiMsg));
+  drawWifi();
+  wifiScanBusy = true;
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, false);
   WiFi.scanDelete();
@@ -3950,10 +3949,12 @@ void startWifiScan() {
 }
 
 void drawWifi() {
+  if (wifiScanBusy) return;
   if (mtaKeyEdit) {
     drawMtaKey();
     return;
   }
+  if (page != PG_WIFI) settleTwice();
   page = PG_WIFI;
   gfx->fillScreen(COL_BG);
   chip(8, 8, 140, 36, "< BACK", false);
@@ -4096,7 +4097,7 @@ void openWifi() {
   wifiFocus = wifiSsid[0] ? 1 : 0;
   wifiMsg[0] = 0;
   startWifiScan();
-  drawWifi();
+  settleGlass();
 }
 
 void wifiAppend(char c) {
@@ -4143,7 +4144,10 @@ void pollWifiScan() {
     wifiMsg[0] = 0;
   else
     strlcpy(wifiMsg, "none found  type name", sizeof(wifiMsg));
-  if (page == PG_WIFI) drawWifi();
+  if (page == PG_WIFI) {
+    settleGlass();
+    drawWifi();
+  }
 }
 
 void applyWifiSave() {
@@ -4298,6 +4302,12 @@ int trainAt(int x, int y) {
 
 void settleGlass() {
   if (rgbBus) rgbBus->restartPanel();
+}
+
+void settleTwice() {
+  if (!rgbBus) return;
+  rgbBus->restartPanel();
+  rgbBus->restartPanel();
 }
 
 void tapSetTabs(int x, int y) {
@@ -4576,7 +4586,7 @@ void onTap(int x, int y) {
   }
   if (hit(x, y, 660, 8, 792, 44)) {
     startWifiScan();
-    drawWifi();
+    settleGlass();
     return;
   }
   if (hit(x, y, 8, 52, 64, 88) && wifiScanTop > 0) {
@@ -4700,7 +4710,7 @@ void connectWifi() {
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(50);
   wifiOk = wifiLinked();
-  settleGlass();
+  settleTwice();
   drawHome();
   if (wifiOk) {
     delay(3000);
